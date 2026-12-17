@@ -89,11 +89,46 @@ class _Rule:
     action: str
     names: tuple[str, ...]
     conditional: bool
+    included_arches: tuple[str, ...] = ()
+    excluded_arches: tuple[str, ...] = ()
+
+
+def _object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise AuditError(f"duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+
+def _reject_constant(value: str) -> Any:
+    raise AuditError(f"invalid JSON constant: {value}")
+
+
+def _string_list(value: Any, field: str) -> tuple[str, ...]:
+    if not isinstance(value, list) or not all(isinstance(item, str) and item for item in value):
+        raise AuditError(f"{field} must be a list of non-empty strings")
+    return tuple(value)
+
+
+def _arch_conditions(block: dict[str, Any] | None, index: int, key: str) -> tuple[str, ...]:
+    """Return the architecture list of an includes/excludes block."""
+
+    if block is None or "arches" not in block:
+        return ()
+    return _string_list(block["arches"], f"syscalls[{index}].{key}.arches")
 
 
 def _parse_profile(data: str) -> tuple[str, tuple[str, ...], list[_Rule]]:
+    if data.startswith("\ufeff"):
+        data = data[1:]
     try:
-        raw = json.loads(data)
+        raw = json.loads(
+            data,
+            object_pairs_hook=_object_pairs,
+            parse_constant=_reject_constant,
+        )
     except json.JSONDecodeError as exc:
         raise AuditError(f"invalid JSON: {exc.msg} at line {exc.lineno}") from exc
     if not isinstance(raw, dict):
@@ -106,11 +141,10 @@ def _parse_profile(data: str) -> tuple[str, tuple[str, ...], list[_Rule]]:
         raise AuditError(f"unknown defaultAction: {default_action}")
 
     architectures_raw = raw.get("architectures", [])
-    if not isinstance(architectures_raw, list) or not all(
-        isinstance(item, str) and item for item in architectures_raw
-    ):
-        raise AuditError("architectures must be a list of non-empty strings")
-    architectures = tuple(architectures_raw)
+    architectures = _string_list(architectures_raw, "architectures")
+
+    if "flags" in raw:
+        _string_list(raw["flags"], "flags")
 
     syscalls_raw = raw.get("syscalls", [])
     if not isinstance(syscalls_raw, list):
@@ -135,31 +169,47 @@ def _parse_profile(data: str) -> tuple[str, tuple[str, ...], list[_Rule]]:
         args = entry.get("args", [])
         if not isinstance(args, list):
             raise AuditError(f"syscalls[{index}].args must be a list")
+        for arg_index, arg in enumerate(args):
+            if not isinstance(arg, dict):
+                raise AuditError(f"syscalls[{index}].args[{arg_index}] must be an object")
         includes = entry.get("includes")
         excludes = entry.get("excludes")
         if includes is not None and not isinstance(includes, dict):
             raise AuditError(f"syscalls[{index}].includes must be an object")
         if excludes is not None and not isinstance(excludes, dict):
             raise AuditError(f"syscalls[{index}].excludes must be an object")
+        included_arches = _arch_conditions(includes, index, "includes")
+        excluded_arches = _arch_conditions(excludes, index, "excludes")
         conditional = bool(args) or bool(includes) or bool(excludes)
         rules.append(
             _Rule(
                 action=action,
                 names=tuple(names),
                 conditional=conditional,
+                included_arches=included_arches,
+                excluded_arches=excluded_arches,
             )
         )
     return default_action, architectures, rules
+
+
+def _rule_applies(rule: _Rule, architectures: tuple[str, ...]) -> bool:
+    if not architectures:
+        return True
+    if rule.included_arches and not (set(architectures) & set(rule.included_arches)):
+        return False
+    return not (rule.excluded_arches and set(architectures) <= set(rule.excluded_arches))
 
 
 def _syscall_finding(
     name: str,
     default_action: str,
     rules: list[_Rule],
+    architectures: tuple[str, ...],
     severity: str,
     reason: str,
 ) -> Finding | None:
-    matching = [rule for rule in rules if name in rule.names]
+    matching = [rule for rule in rules if name in rule.names and _rule_applies(rule, architectures)]
     allow_rules = [rule for rule in matching if rule.action in ALLOW_ACTIONS]
     deny_rules = [rule for rule in matching if rule.action in DENY_ACTIONS]
     default_allows = default_action in ALLOW_ACTIONS
@@ -212,10 +262,57 @@ def audit_profile(data: str, profile_name: str = "<input>") -> AuditResult:
                 ),
             )
         )
+    if not architectures and rules:
+        findings.append(
+            Finding(
+                severity="low",
+                code="missing-architectures",
+                message=(
+                    "architectures is empty; OCI runtimes require at least one "
+                    "architecture, so the profile may not load"
+                ),
+            )
+        )
+
+    for index, rule in enumerate(rules):
+        if len(set(rule.names)) != len(rule.names):
+            duplicates = sorted({name for name in rule.names if rule.names.count(name) > 1})
+            findings.append(
+                Finding(
+                    severity="low",
+                    code="duplicate-syscall",
+                    message=f"syscalls[{index}] repeats syscall names: {', '.join(duplicates)}",
+                )
+            )
+
+    action_sets: dict[str, tuple[bool, bool]] = {}
+    for rule in rules:
+        if not _rule_applies(rule, architectures):
+            continue
+        is_allow = rule.action in ALLOW_ACTIONS
+        for name in rule.names:
+            has_allow, has_deny = action_sets.get(name, (False, False))
+            action_sets[name] = (has_allow or is_allow, has_deny or not is_allow)
+    for name in sorted(action_sets):
+        has_allow, has_deny = action_sets[name]
+        if has_allow and has_deny:
+            findings.append(
+                Finding(
+                    severity="low",
+                    code="conflicting-rule",
+                    syscall=name,
+                    message=(
+                        f"{name} has both allow and deny rules; an explicit allow "
+                        "rule wins in this audit, verify the runtime behavior"
+                    ),
+                )
+            )
 
     for name in sorted(DANGEROUS_SYSCALLS):
         severity, reason = DANGEROUS_SYSCALLS[name]
-        finding = _syscall_finding(name, default_action, rules, severity=severity, reason=reason)
+        finding = _syscall_finding(
+            name, default_action, rules, architectures, severity=severity, reason=reason
+        )
         if finding is not None:
             findings.append(finding)
 
