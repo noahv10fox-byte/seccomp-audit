@@ -294,7 +294,7 @@ def test_cli_file_json_strict_stdin_and_errors(
     with pytest.raises(SystemExit) as exc:
         main(["--version"])
     assert exc.value.code == 0
-    assert capsys.readouterr().out.strip() == "seccomp-audit 0.2.0"
+    assert capsys.readouterr().out.strip() == "seccomp-audit 0.3.0"
 
 
 def test_architecture_scoped_rules_are_evaluated() -> None:

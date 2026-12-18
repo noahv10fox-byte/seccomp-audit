@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 
-_Version: 0.2.0_
+_Version: 0.3.0_
 
 `seccomp-audit` reads OCI/libseccomp JSON profiles offline and reports risky
 rules: deny-list `defaultAction`, dangerous allowed syscalls, conflicting or
@@ -103,6 +103,32 @@ cat profile.json | seccomp-audit - --strict
   non-string/non-list `names`, unknown actions and unknown `defaultAction` are
   rejected with `AuditError`. Unknown extra fields are ignored.
 
+## CI integration (0.3.0)
+
+The audit can run as a CI gate:
+
+```sh
+# SARIF 2.1.0 for code scanning dashboards
+seccomp-audit demo.json --format sarif > seccomp-audit.sarif
+
+# Gate only on high findings, hide low findings from reports
+seccomp-audit demo.json --fail-on high --min-severity medium
+
+# Accept current findings, then fail only on new ones
+seccomp-audit demo.json --write-baseline baseline.json
+seccomp-audit demo.json --baseline baseline.json --fail-on medium
+
+# Suppress accepted findings with a code and an optional path glob
+printf 'weak-setting sysctl.d/*\n' > .auditignore
+seccomp-audit demo.json --ignore .auditignore --fail-on high
+```
+
+`--fail-on` accepts `none`, `low`, `medium` or `high`; `--strict` still means
+"fail on any finding". `--format` accepts `text`, `json` or `sarif`, and
+`--json` remains an alias for JSON. Baseline files store stable fingerprints
+built from the rule code and message, not line numbers. `.auditignore` lines
+use `<code> [path-glob]` and `#` comments.
+
 ## Limits
 
 - This is a static heuristic, not a seccomp runtime test. It does not load or
@@ -122,6 +148,9 @@ cat profile.json | seccomp-audit - --strict
   and Docker default profile snippets embedded in other JSON are not handled;
   `listenerPath`, `comment` and other extra fields are ignored.
 - Directory scans read every `*.json` file with no size limit.
+
+- - Syscall filters are not evaluated; `args` conditions and `errnoRet` values are
+  reported as profile data but not scored.
 
 ## Development
 
